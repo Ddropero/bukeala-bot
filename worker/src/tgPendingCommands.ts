@@ -90,6 +90,15 @@ export async function procesarComandosPendientes(
   const lista = await cargarComandosPendientes(env);
   if (lista.length === 0) return resumen;
 
+  // Portal rechazando al Worker (portalBlock.ts): reintentar ahora fallaría sin
+  // llegar al portal, gastaría los intentos del comando y mandaría un falso
+  // "Bukeala volvió". Se esperan en cola hasta que el portal responda.
+  const { portalBlockedNow } = await import("./portalBlock");
+  if (await portalBlockedNow(env)) {
+    console.log(`[tg-pending] portal bloqueando al bot; ${lista.length} comando(s) siguen en cola`);
+    return resumen;
+  }
+
   // Candado corto: la captura de cookies y el evento `ok` del Native Host
   // llegan con segundos de diferencia; sin esto el usuario recibiría todo dos veces.
   if (await env.STATE.get(KV_LOCK)) {

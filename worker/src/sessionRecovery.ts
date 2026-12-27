@@ -1,5 +1,6 @@
 import type { Env } from "./env";
 import { getDoctorRecipients } from "./users";
+import { breakerOpen, readPortalBlock } from "./portalBlock";
 
 const REQUEST_KEY = "nativeHost:refreshRequest";
 const REQUEST_TTL = 7 * 24 * 60 * 60;
@@ -83,6 +84,13 @@ export async function requestRecovery(
     if (!numericChat(current.requestedBy)) current.requestedBy = requestedBy;
     await saveRequest(env, current);
     return { esperaHasta };
+  }
+  // Portal rechazando al Worker (portalBlock.ts): una recuperación automática
+  // no lo arregla y cada intento de la VM toca el portal. No se abre una
+  // solicitud nueva; una orden explícita de una persona (/sesion_renew) sí pasa.
+  if (!manual) {
+    const block = await readPortalBlock(env);
+    if (block && breakerOpen(block, now)) return { esperaHasta: block.until };
   }
   await saveRequest(env, {
     version: 2,

@@ -1,5 +1,5 @@
 import type { Env } from "./env";
-import { SessionExpiredError } from "./bukeala";
+import { PortalBlockedError, SessionExpiredError } from "./bukeala";
 import { validComponentsResponse, type getRecoveryStatus } from "./sessionRecovery";
 
 type RecoveryStatus = Awaited<ReturnType<typeof getRecoveryStatus>> | null;
@@ -51,7 +51,7 @@ async function agendaConfirmsSession(response: Response): Promise<boolean> {
  * no-200 para que la VM lo trate como ambiguo y reintente en vez de descartar
  * una sesión buena por un hipo de infraestructura.
  */
-export type SessionCheck = { alive: boolean; note: string; error?: unknown; inconclusive?: boolean };
+export type SessionCheck = { alive: boolean; note: string; error?: unknown; inconclusive?: boolean; blocked?: boolean };
 
 /**
  * ÚNICA regla para decidir si la sesión guardada sirve (/estado, keepAlive y
@@ -103,6 +103,15 @@ export async function checkSessionUsable(
   } catch (error) {
     // SessionExpiredError (302 al login, 401/403, sin cookies) es un rechazo
     // real; cualquier otra excepción es red/proxy y no decide nada.
+    // PortalBlockedError (27-dic-2026): el borde del portal rechazó al Worker.
+    // No es un veredicto sobre la sesión; va primero porque hereda de
+    // SessionExpiredError.
+    if (error instanceof PortalBlockedError) {
+      return {
+        alive: false, note: "el portal está rechazando al bot (HTTP 403): no se pudo comprobar la sesión",
+        error, inconclusive: true, blocked: true,
+      };
+    }
     const expired = error instanceof SessionExpiredError;
     return {
       alive: false,
@@ -119,8 +128,11 @@ export async function checkSessionUsable(
  * Antes un 5xx de Bukeala (sin excepción) caía en "expired" y pedía una
  * renovación innecesaria por un hipo del portal.
  */
-export function keepAliveAction(check: SessionCheck): "alive" | "expired" | "inconclusive" {
+export function keepAliveAction(check: SessionCheck): "alive" | "expired" | "inconclusive" | "blocked" {
   if (check.alive) return "alive";
+  // Bloqueado por el portal: ni se da por vencida ni se pide renovación (la VM
+  // no puede arreglar un rechazo al Worker, y cada intento suyo toca el portal).
+  if (check.blocked) return "blocked";
   return check.inconclusive ? "inconclusive" : "expired";
 }
 
@@ -136,8 +148,8 @@ export async function sessionCheckResponse(
   loadAgenda: () => Promise<Response>,
 ): Promise<{ status: 200 | 401 | 503; body: Record<string, unknown> }> {
   if (!expectedToken || token !== expectedToken) return { status: 401, body: { error: "unauthorized" } };
-  const { alive, note, inconclusive } = await checkSessionUsable(loadComponents, loadAgenda);
-  if (inconclusive) return { status: 503, body: { alive: false, inconclusive: true, note } };
+  const { alive, note, inconclusive, blocked } = await checkSessionUsable(loadComponents, loadAgenda);
+  if (inconclusive) return { status: 503, body: { alive: false, inconclusive: true, ...(blocked ? { blocked: true } : {}), note } };
   return { status: 200, body: { alive, note } };
 }
 

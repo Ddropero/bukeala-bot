@@ -3144,10 +3144,20 @@ function secondsToHHMM(s: number): string {
  * mitad de un flujo) solo se pide la renovación y se avisa.
  */
 async function wakeSessionAndNotify(env: Env, chatId: string, text?: string): Promise<void> {
+  // Portal rechazando al Worker (portalBlock.ts): no es una sesión caída. No se
+  // pide recuperación a la VM (no lo arregla y toca el portal); el comando se
+  // encola igual y se retoma solo cuando el portal vuelva a responder.
+  let bloqueado = false;
   try {
-    await requestRefresh(env, chatId);
-  } catch (e) {
-    console.log("[wakeSession] requestRefresh falló:", (e as Error).message);
+    const { portalBlockedNow } = await import("./portalBlock");
+    bloqueado = await portalBlockedNow(env);
+  } catch { /* sin dato: se trata como sesión caída */ }
+  if (!bloqueado) {
+    try {
+      await requestRefresh(env, chatId);
+    } catch (e) {
+      console.log("[wakeSession] requestRefresh falló:", (e as Error).message);
+    }
   }
   let cola: "nuevo" | "repetido" | "error" = "error";
   if (text) {
@@ -3156,6 +3166,16 @@ async function wakeSessionAndNotify(env: Env, chatId: string, text?: string): Pr
     } catch (e) {
       console.log("[wakeSession] encolar falló:", (e as Error).message);
     }
+  }
+  if (bloqueado) {
+    const { PORTAL_BLOCKED_REPLY } = await import("./portalBlock");
+    const cierre = text && cola !== "error"
+      ? "\nGuardé tu comando y te envío aquí el resultado cuando el portal vuelva a responder — no tienes que repetirlo."
+      : "\nPuedes consultar /estado y repetir el último paso cuando el portal vuelva a responder.";
+    try { await sendMessage(env, chatId, PORTAL_BLOCKED_REPLY + cierre); } catch (e) {
+      console.log("[wakeSession] aviso falló:", (e as Error).message);
+    }
+    return;
   }
   const msg =
     text && cola !== "error"

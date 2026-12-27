@@ -39,6 +39,7 @@ import { getAllRecipients } from "./users";
 import { appendHistory } from "./claudeAi";
 import { createQuoteTicket } from "./quotesBot";
 import { requestRefresh } from "./handlers/nativeHostEvent";
+import { portalBlockedNow } from "./portalBlock";
 import { type MessagingChannel, WHATSAPP_CHANNEL, INSTAGRAM_CHANNEL } from "./messagingChannel";
 
 const MAX_TOOL_LOOPS = 8;
@@ -1477,7 +1478,9 @@ async function queuePendingRequest(
       `WhatsApp: <code>${escapeHtml(req.fromPhone)}</code>\n` +
       `Solicita: ${escapeHtml(req.details)}\n` +
       (req.requestedDate ? `Fecha pedida: ${escapeHtml(req.requestedDate)}\n` : "") +
-      `\n<i>Renueva sesión Bukeala (/sesion_renew). Apenas se renueve, el bot procesa la cola automáticamente y le manda WhatsApp al paciente con sus cupos.</i>`;
+      ((await portalBlockedNow(env).catch(() => false))
+        ? `\n<i>El portal de Bukeala está respondiendo HTTP 403 al bot; renovar la sesión probablemente no lo arregla. Cuando el portal vuelva a responder, el bot procesa la cola y le escribe al paciente. Si es urgente, agéndalo directamente en Bukeala.</i>`
+        : `\n<i>Renueva sesión Bukeala (/sesion_renew). Apenas se renueve, el bot procesa la cola automáticamente y le manda WhatsApp al paciente con sus cupos.</i>`);
     for (const chatId of recipients) {
       await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
         method: "POST",
@@ -1509,6 +1512,14 @@ export async function processPendingRequests(
 ): Promise<{ processed: number; remaining: number; details: string[] }> {
   const pending = await loadPendingRequests(env);
   if (pending.length === 0) return { processed: 0, remaining: 0, details: [] };
+
+  // Portal rechazando al Worker (portalBlock.ts): toda consulta fallaría sin
+  // llegar al portal. No se toca la cola ni se avisa "sigue caído" con cada
+  // captura; se procesa cuando el keepAlive vuelva a ver la sesión viva.
+  if (await portalBlockedNow(env)) {
+    console.log(`[pending] portal bloqueando al bot; ${pending.length} solicitudes siguen en cola`);
+    return { processed: 0, remaining: pending.length, details: [] };
+  }
 
   console.log(`[pending] processing ${pending.length} requests`);
   // Atomically take ownership: clear the queue, re-add only what still fails

@@ -1,10 +1,26 @@
 import type { Env } from "./env";
 import { cookieHeader, clearSession, updateCookiesFromResponse } from "./kv";
+import { breakerOpen, looksLikeEdgeBlock, notePortalBlock, notePortalUnblocked, readPortalBlock, reserveProbe } from "./portalBlock";
 
 export class SessionExpiredError extends Error {
   constructor() {
     super("Bukeala session expired or missing");
     this.name = "SessionExpiredError";
+  }
+}
+
+/**
+ * El BORDE del portal rechazó al Worker (403 genérico) o el cortacircuito está
+ * abierto por un rechazo reciente: ver portalBlock.ts. No dice nada sobre la
+ * sesión. Hereda de SessionExpiredError para que todos los llamadores que ya
+ * encolan o avisan ante una sesión caída sigan funcionando igual; quien
+ * necesite distinguirlo (keepAlive, /estado, la VM) pregunta por esta clase.
+ */
+export class PortalBlockedError extends SessionExpiredError {
+  constructor() {
+    super();
+    this.name = "PortalBlockedError";
+    this.message = "Bukeala edge is rejecting the Worker (HTTP 403)";
   }
 }
 
@@ -34,6 +50,17 @@ export class Bukeala {
     const targetHost = new URL(targetUrl).hostname;
     const cookie = await cookieHeader(this.env, targetHost);
     if (!cookie) throw new SessionExpiredError();
+
+    // Cortacircuito: si el borde del portal acaba de rechazarnos, no se le pide
+    // nada hasta que toque la siguiente sonda (portalBlock.ts). Solo aplica al
+    // host de citas; el CAS (colsanitas) tiene su propio comportamiento.
+    const guarded = targetHost.endsWith("tuscitasmedicas.com");
+    const startedAt = Date.now();
+    const block = guarded ? await readPortalBlock(this.env) : null;
+    if (breakerOpen(block, startedAt)) throw new PortalBlockedError();
+    // Espera vencida: UNA petición prueba el portal; las demás de esta corrida
+    // (los crons piden varios días en paralelo) no salen hasta saber el resultado.
+    if (!reserveProbe(block, startedAt)) throw new PortalBlockedError();
 
     const headers = new Headers(init.headers);
     headers.set("Cookie", cookie);
@@ -87,7 +114,15 @@ export class Bukeala {
       const respHeaders: Record<string, string> = {};
       res.headers.forEach((v, k) => { respHeaders[k] = v; });
       console.log(`[bukeala] DETAIL status=${res.status} headers=${JSON.stringify(respHeaders).slice(0, 500)} body=${body.slice(0, 300)}`);
+      if (guarded && looksLikeEdgeBlock(res.status, res.headers.get("content-type"), body)) {
+        await notePortalBlock(this.env);
+        throw new PortalBlockedError();
+      }
     }
+    // Veníamos de un bloqueo y el portal contestó algo que no es el 403 de
+    // borde (aunque sea un 302 al login): el bloqueo terminó. Un 5xx no cuenta,
+    // puede generarlo el propio borde.
+    if (block && res.status < 500) await notePortalUnblocked(this.env, startedAt);
 
     // Cookie auto-update: capture rotated cookies from response Set-Cookie
     // headers. Critical for CAS renewal flow (new JSESSIONID arrives via

@@ -18,7 +18,7 @@ import {
   handleExtensionSendComplete,
   handleExtensionStatus,
 } from "./handlers/extensionCommand";
-import { Bukeala, SessionExpiredError } from "./bukeala";
+import { Bukeala, PortalBlockedError, SessionExpiredError } from "./bukeala";
 import { loadSession } from "./kv";
 import { dailySummary } from "./cron/dailySummary";
 import { newBookingsCheck } from "./cron/newBookingsWatch";
@@ -307,7 +307,11 @@ app.get("/debug/measure", async (c) => {
     status = r.status;
     await r.text();
   } catch (e) {
-    return c.json({ alive: false, ageMin: +ageMin.toFixed(2), status: "expired", err: (e as Error).message.slice(0, 60) });
+    const blocked = e instanceof PortalBlockedError;
+    return c.json({
+      alive: false, ageMin: +ageMin.toFixed(2), status: blocked ? "blocked" : "expired",
+      ...(blocked ? { blocked: true } : {}), err: (e as Error).message.slice(0, 60),
+    });
   }
   return c.json({ alive: status === 200, ageMin: +ageMin.toFixed(2), status, cookies: s.cookies.length });
 });
@@ -998,6 +1002,13 @@ async function keepAlive(env: Env): Promise<void> {
       () => b.getAgenda(todayBogotaDashed(), AGENDA_AREA_ID, false),
     );
     const action = keepAliveAction(check);
+    if (action === "blocked") {
+      // El portal rechaza al Worker (portalBlock.ts). No es la sesión: no se
+      // registra su muerte, no se pide renovación y no se avisa de "vencida".
+      // El aviso propio del bloqueo y las esperas los lleva portalBlock.
+      console.log(`[keepalive] ${check.note}; no se renueva ni se da por vencida`);
+      return;
+    }
     if (action === "inconclusive") {
       // 5xx de Bukeala, red o proxy: sin veredicto. No se pide renovación ni
       // se avisa; el siguiente ping (3 min) vuelve a mirar.
